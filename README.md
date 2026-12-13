@@ -62,6 +62,30 @@ cd ~/repos/tool-first-dev/.agents/plugins/dev-tools
 PYTHONPATH=. .venv/bin/pytest -q tests/
 ```
 
+## Languages
+
+| Language | Extensions | What is indexed |
+|---|---|---|
+| Python | `.py` | classes, functions, nested defs (`outer.inner`), imports, calls |
+| JavaScript / TypeScript | `.js .mjs .cjs .jsx .ts .mts .cts .tsx` | functions, classes, methods, arrow functions, interfaces, type aliases, enums, imports, calls |
+| Go | `.go` | funcs, methods (`Receiver.Method`), structs, interfaces, imports (package level), calls |
+| Rust | `.rs` | fns, `impl` methods (`Type.method`), structs, enums, traits, `use`/`mod`, calls |
+| Java | `.java` | classes, interfaces, enums, records, methods, constructors, imports, calls, `new` |
+| Bash | `.sh .bash` | functions, `source`/`.` imports, calls to project functions (builtins filtered) |
+| HTML / CSS | `.html .htm .css` | elements with `id`, `<script src>`/stylesheet links; class/id selectors, `@import` |
+| OpenEdge ABL | `.p .w .cls .i` | programs, internal procedures, functions, classes, methods, temp-tables; `RUN` (internal and external `.p`), `{include.i}`, `USING`, `NEW`, `obj:Method()`, `DYNAMIC-FUNCTION('x')`; table use (`FIND`, `FOR EACH ... OF`, `DEFINE BUFFER`, `CAN-FIND`, `CREATE`, `DELETE`) |
+| OpenEdge schema | `.df` | tables, fields (`Table.Field`), indexes, sequences (no grammar needed; no header required) |
+
+ABL notes:
+- ABL is matched case-insensitively. `lookup_symbol("lib/pricing.p")` finds the callers of a program.
+- `lookup_symbol` on a table (from a `.df` file, or a temp-table) returns `table_users`.
+- ABL analysis is static only; no OpenEdge install or COMPILE XREF is needed. `RUN VALUE(...)` and computed `DYNAMIC-FUNCTION` calls are counted as `dynamic_calls` in `outline`, not guessed.
+- The ABL grammar is an optional extra: `pyproject.toml` `[abl]`, pinned to tree-sitter-abl v0.0.54. It is built from git and needs a C compiler. `setup.sh` installs it, and if the build fails ABL files are reported as unparsed; set `TFD_SKIP_ABL=1` to skip it. `index_status` shows the status of each grammar.
+
+`run_tests` uses `tests.python` if it is set, then `$APP_VENV`, then the project `.venv`, then the toolkit's own Python. Its output names the interpreter it used.
+
+Tests for non-Python languages run through `"tests": {"commands": {".go": ["go", "test", "./..."]}}` in `.agents/config.json`. The legacy `js_command` still works.
+
 `tests/test_navigation.py` includes a dogfooding test: the toolkit's own `src/` must pass its header, drift, and Ruff rules.
 
 ---

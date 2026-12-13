@@ -2,7 +2,7 @@
 Purpose: SQLite-backed knowledge graph of files, symbols, call/import edges, summaries, and vectors.
 Role: repository
 Patterns: repository-pattern
-Tests: tests/test_toolkit.py, tests/test_navigation.py
+Tests: tests/test_toolkit.py, tests/test_navigation.py, tests/test_languages.py
 Invariants: Parameterized SQL only; callers/importers are resolved through imports, not bare names.
 """
 
@@ -16,22 +16,26 @@ from typing import Any
 
 from .config import is_test_path
 from .headers import ModuleHeader
+from .languages import CASE_INSENSITIVE, MODULE_EXTENSIONS
 from .parser import ParsedFile
 
-JS_EXTS = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx")
+RUST_PATH_PREFIXES = ("crate.", "self.", "super.")
 
 
 def normalize_module(spec: str) -> str:
-    """Normalize a Python dotted / relative or JS path import spec to a dotted module path."""
-    s = spec.strip().strip("'\"")
+    """Normalize an import/include/RUN spec (Python dotted, JS/ABL path, Rust ::) to a dotted path."""
+    s = spec.strip().strip("'\"").replace("::", ".")
     while s.startswith(("./", "../")):
         s = s[2:] if s.startswith("./") else s[3:]
-    for ext in JS_EXTS + (".py",):
-        if s.endswith(ext):
+    low = s.lower()
+    for ext in MODULE_EXTENSIONS:
+        if low.endswith(ext) and len(s) > len(ext):
             s = s[: -len(ext)]
             break
     s = s.lstrip(".").replace("/", ".")
-    if s.endswith(".index") or s.endswith(".__init__"):
+    while s.startswith(RUST_PATH_PREFIXES):
+        s = s.split(".", 1)[1] if "." in s else ""
+    if s.endswith((".index", ".__init__", ".mod")):
         s = s.rsplit(".", 1)[0]
     return s
 
@@ -42,12 +46,25 @@ def file_module(rel_path: str) -> str:
 
 
 def module_matches(import_spec: str, rel_path: str) -> bool:
-    """True if an import spec plausibly refers to the module stored at rel_path."""
-    imp = normalize_module(import_spec)
+    """True if an import spec plausibly refers to the module stored at rel_path.
+
+    Matching is case-insensitive (ABL PROPATH and Windows-authored include paths are), and a
+    Go import names a package directory, so it matches any .go file directly inside it.
+    """
+    imp = normalize_module(import_spec).lower()
     if not imp:
         return False
-    mod = file_module(rel_path)
-    return mod == imp or mod.endswith(f".{imp}")
+    mod = file_module(rel_path).lower()
+    if mod == imp or mod.endswith(f".{imp}"):
+        return True
+    if rel_path.endswith(".go") and "." in mod:
+        pkg = mod.rsplit(".", 1)[0]
+        return pkg == imp or pkg.endswith(f".{imp}") or imp.endswith(f".{pkg}")
+    return False
+
+
+def _looks_like_path(symbol: str) -> bool:
+    return "/" in symbol or symbol.lower().endswith((".p", ".w"))
 
 
 def _compact(entry: dict[str, Any]) -> dict[str, Any]:
@@ -399,11 +416,20 @@ class GraphStore:
 
     @staticmethod
     def _imports_name_from(imports: list[str], name: str, def_file: str) -> bool:
-        """True if an import list brings `name` in from the module defined by def_file."""
-        suffix = f".{name}"
-        return any(
-            imp.endswith(suffix) and module_matches(imp[: -len(suffix)], def_file) for imp in imports
-        )
+        """True if an import list brings `name` in from the module defined by def_file.
+
+        Covers `from mod import name` (prefix is the module) and class-per-file imports such as
+        Java `import a.b.Repo;` / ABL `USING a.b.Repo.` (the import is the file itself).
+        """
+        low = name.lower()
+        for imp in imports:
+            norm = normalize_module(imp)
+            if not norm.lower().endswith(f".{low}") and norm.lower() != low:
+                continue
+            prefix = norm[: -len(name) - 1] if "." in norm else ""
+            if (prefix and module_matches(prefix, def_file)) or module_matches(norm, def_file):
+                return True
+        return False
 
     @staticmethod
     def _imported_module_aliases(imports: list[str], def_file: str) -> set[str]:
@@ -427,14 +453,22 @@ class GraphStore:
         def_file = definition["file_path"]
         qname = definition["qualified_name"]
         owner = qname.rsplit(".", 1)[0] if "." in qname else ""
+        if definition.get("case_insensitive"):
+            target, name, qname, owner = target.lower(), name.lower(), qname.lower(), owner.lower()
+        if definition["kind"] == "program":
+            # RUN lib/pricing.p — PROPATH-relative, so match by path suffix
+            return "import" if module_matches(target, def_file) and _looks_like_path(target) else None
         prefix = target[: -len(name) - 1] if target.endswith(f".{name}") else None
         if target != name and prefix is None:
             return None
 
         if caller_file == def_file:
-            if target in {name, qname} or prefix in {"self", "cls", owner}:
+            if target in {name, qname} or prefix in {"self", "cls", "this-object", owner}:
                 return "same_file"
             return None
+
+        if prefix and module_matches(f"{prefix}.{name}", def_file):
+            return "import"  # fully qualified reference, e.g. NEW app.repo.OrderRepo()
 
         if target == name:
             return "import" if self._imports_name_from(imports, name, def_file) else None
@@ -491,20 +525,49 @@ class GraphStore:
             path: Optional project-relative file to disambiguate same-named symbols.
             limit: Max entries per list; overflow counts are reported under `truncated`.
         """
-        short_name = symbol.split(".")[-1]
+        is_path = _looks_like_path(symbol)
+        short_name = symbol if is_path else symbol.split(".")[-1]
         with self._connect() as conn:
-            defs = conn.execute(
-                """
-                SELECT file_path, name, qualified_name, kind, start_line, end_line, signature, docstring
-                FROM symbols
-                WHERE name = ? OR qualified_name = ? OR qualified_name LIKE ?
-                ORDER BY file_path, start_line
-                """,
-                (symbol, symbol, f"%.{symbol}"),
-            ).fetchall()
-            definitions = [dict(r) for r in defs]
-            if "." in symbol:
-                exact = [d for d in definitions if d["qualified_name"].endswith(symbol)]
+            def_sql = """
+                SELECT s.file_path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line,
+                       s.signature, s.docstring, f.language
+                FROM symbols s JOIN files f ON f.path = s.file_path
+                WHERE {where}
+                ORDER BY s.file_path, s.start_line
+            """
+            if is_path:
+                rows = conn.execute(
+                    def_sql.format(where="s.kind = 'program' AND (s.qualified_name = ? COLLATE NOCASE "
+                                   "OR s.qualified_name LIKE ? OR s.name = ? COLLATE NOCASE)"),
+                    (symbol.lstrip("./"), f"%/{symbol.lstrip('./')}", symbol),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    def_sql.format(where="s.name = ? OR s.qualified_name = ? OR s.qualified_name LIKE ?"),
+                    (symbol, symbol, f"%.{symbol}"),
+                ).fetchall()
+                if not rows:
+                    # Case-insensitive languages (ABL, .df): CUSTOMER == Customer
+                    rows = [
+                        r
+                        for r in conn.execute(
+                            def_sql.format(
+                                where="s.name = ? COLLATE NOCASE OR s.qualified_name = ? COLLATE NOCASE "
+                                "OR s.qualified_name LIKE ?"
+                            ),
+                            (symbol, symbol, f"%.{symbol}"),
+                        ).fetchall()
+                        if r["language"] in CASE_INSENSITIVE
+                    ]
+            definitions = []
+            for r in rows:
+                d = dict(r)
+                if d.pop("language") in CASE_INSENSITIVE:
+                    d["case_insensitive"] = True
+                definitions.append(d)
+            if "." in symbol and not is_path:
+                low = symbol.lower()
+                exact = [d for d in definitions if d["qualified_name"].lower().endswith(low)]
                 definitions = exact or definitions
             if path:
                 norm = path.strip().lstrip("./")
@@ -512,20 +575,24 @@ class GraphStore:
 
             result: dict[str, Any] = {"symbol": symbol, "definitions": definitions}
             if not include_impact or not definitions:
+                for d in definitions:
+                    d.pop("case_insensitive", None)
                 return result
 
             imports_by_file = self._imports_by_file(conn)
             multi = len({d["file_path"] for d in definitions}) > 1
 
             # Callers: name-filtered in SQL, then resolved through the caller's imports
+            any_ci = any(d.get("case_insensitive") for d in definitions)
+            collate = " COLLATE NOCASE" if any_ci else ""
             call_rows = conn.execute(
-                """
+                f"""
                 SELECT DISTINCT source_file, source_symbol, target, line_number
                 FROM edges
-                WHERE edge_type = 'calls' AND (target = ? OR target LIKE ?)
+                WHERE edge_type = 'calls' AND (target = ?{collate} OR target LIKE ? OR target LIKE ?)
                 ORDER BY source_file, line_number
                 """,
-                (short_name, f"%.{short_name}"),
+                (short_name, f"%.{short_name}", f"%/{short_name}" if is_path else f"%.{short_name}"),
             ).fetchall()
             callers: list[dict[str, Any]] = []
             unresolved = 0
@@ -594,8 +661,9 @@ class GraphStore:
                     (d["file_path"],),
                 ).fetchall()
                 for r in imp_rows:
-                    t = r["target"]
-                    if (t.endswith(f".{d['name']}") and module_matches(t[: -len(d["name"]) - 1], d["file_path"])):
+                    if self._imports_name_from([r["target"]], d["name"], d["file_path"]) or (
+                        d["kind"] == "program" and module_matches(r["target"], d["file_path"])
+                    ):
                         importers.append(dict(r))
 
             covering: set[str] = set()
@@ -612,6 +680,31 @@ class GraphStore:
                 if is_test_path(i["source_file"]):
                     covering.add(i["source_file"])
 
+            table_users: list[dict[str, Any]] = []
+            for d in definitions:
+                if d["kind"] != "table":
+                    continue
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT source_file, source_symbol, line_number FROM edges
+                    WHERE edge_type = 'uses_table' AND target = ? COLLATE NOCASE
+                    ORDER BY source_file, line_number
+                    """,
+                    (d["name"],),
+                ).fetchall()
+                schema_table = d["file_path"].lower().endswith(".df")
+                for r in rows:
+                    # Temp-tables are file-local; schema (.df) tables are global
+                    if schema_table or r["source_file"] == d["file_path"]:
+                        table_users.append(dict(r))
+            # Report each (file, symbol) once, at its first use
+            seen_users: set[tuple[str, str]] = set()
+            table_users = [
+                u for u in table_users
+                if (u["source_file"], u["source_symbol"]) not in seen_users
+                and not seen_users.add((u["source_file"], u["source_symbol"]))
+            ]
+
         truncated: dict[str, int] = {}
 
         def _cap(name: str, items: list[Any]) -> list[Any]:
@@ -625,6 +718,10 @@ class GraphStore:
         result["external_callees"] = _cap("external_callees", external)
         result["importers"] = _cap("importers", importers)
         result["covering_tests"] = _cap("covering_tests", sorted(covering))
+        if table_users:
+            result["table_users"] = _cap("table_users", table_users)
+        for d in definitions:
+            d.pop("case_insensitive", None)
         if unresolved:
             result["unresolved_name_matches"] = unresolved
         if truncated:

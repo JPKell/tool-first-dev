@@ -34,13 +34,15 @@
 - Checking index freshness -> `index_status` (and `reindex` if stale).
 - Reviewing tool effectiveness and estimated tokens saved -> `tool_metrics`.
 - Fall back to broad file reads or shell grep only when the MCP tools lack what you need.
+- Everything else uses the shell as normal. The MCP tools replace code *navigation*, *running tests*, and *linting* only. Installing packages (pip/uv/npm/apt), building, running the app, git, and other CLIs are allowed. Hooks only redirect commands that *run* pytest or `ruff check/format`, and block writes to `.agents/state/` and secret files.
+- If `run_tests` reports a missing module, install it into the interpreter named in its `python` field, or set `"tests": {"python": "<path>"}` in `.agents/config.json`.
 
 ## Formats
 - Rules and named patterns: `.agents/RULES.md`
 - Role starter templates (used by `scaffold_module`): `.agents/templates/`
 - Plan integration guide: `.agents/PLAN_TOOLING_SECTION.md`
 - Allowed role tags: `page | component | service | repository | router | schema | util | test`
-- Required module header (top docstring for Python, leading `/** ... */` block for JS):
+- Required module header, in the file's comment style: Python docstring; leading `/* */` or `//` block for JS/TS/Go/Rust/Java/CSS/ABL; `#` lines for shell (after the shebang); `<!-- -->` for HTML. `.df` schema files are exempt:
   ```text
   Purpose: One-sentence summary of what this module does.
   Role: service

@@ -1,14 +1,29 @@
 [project]
 name = "project-dev-tools"
-version = "0.2.0"
-description = "Tool-First Development MCP server, Tree-sitter knowledge-graph indexer (with OpenWeightGym summaries/embeddings), and multi-agent hooks."
+version = "0.3.0"
+description = "Tool-First Development MCP server, multi-language Tree-sitter knowledge-graph indexer (with OpenWeightGym summaries/embeddings), and multi-agent hooks."
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.0.0",
     "httpx>=0.27.0",
-    "tree-sitter>=0.23.0",
+    "tree-sitter>=0.25.0",
     "tree-sitter-python>=0.23.0",
     "tree-sitter-javascript>=0.23.0",
+    "tree-sitter-typescript>=0.23.2",
+    "tree-sitter-go>=0.25.0",
+    "tree-sitter-rust>=0.24.0",
+    "tree-sitter-java>=0.23.5",
+    "tree-sitter-bash>=0.25.0",
+    "tree-sitter-html>=0.23.2",
+    "tree-sitter-css>=0.25.0",
     "ruff>=0.9.0",
     "pytest>=8.0.0",
+]
+
+[project.optional-dependencies]
+# OpenEdge ABL (.p/.w/.cls/.i). Not on PyPI: builds from source (needs a C compiler).
+# Pinned to v0.0.54: later commits ship a stale generated parser.c that fails to compile.
+# .df schema dumps need no grammar (built-in parser).
+abl = [
+    "tree-sitter-abl @ git+https://github.com/usagi-coffee/tree-sitter-abl@7f77bb15a458f36a5f918969de24076ff8b03553",
 ]

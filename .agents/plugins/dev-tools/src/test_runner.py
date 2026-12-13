@@ -1,8 +1,8 @@
 """
-Purpose: Compact failure-only test runner (pytest or a configured JS command) and header/Ruff linter.
+Purpose: Compact failure-only test runner (pytest, or a configured per-language command) and header/Ruff linter.
 Role: service
 Patterns: service-layer
-Tests: tests/test_toolkit.py, tests/test_navigation.py
+Tests: tests/test_toolkit.py, tests/test_navigation.py, tests/test_languages.py
 Invariants: Output is bounded (failures only, truncated messages); timeouts return, never raise.
 """
 
@@ -35,8 +35,18 @@ LOC_RE = re.compile(r"^(?P<file>[^:\s]+):(?P<line>\d+):\s*(?P<msg>.*)$")
 
 
 def _select_python(config: ToolkitConfig) -> str:
-    """Prefer container APP_VENV or project .venv python when present; otherwise toolkit python."""
+    """Pick the interpreter for pytest: `tests.python` in config, then APP_VENV, project .venv, toolkit.
+
+    The chosen path is returned in run_tests output so agents know where to install test deps.
+    """
     import os
+
+    configured = config.tests.get("python")
+    if configured:
+        path = Path(configured)
+        path = path if path.is_absolute() else config.project_root / path
+        if path.exists():
+            return str(path)
 
     app_venv = os.environ.get("APP_VENV")
     if app_venv:
@@ -104,20 +114,48 @@ def _parse_pytest_failures(output: str) -> list[dict[str, Any]]:
     return failures
 
 
-def _run_js_tests(cfg: ToolkitConfig, targets: list[str]) -> dict[str, Any]:
-    """Run the configured `tests.js_command` and return exit status plus a bounded output tail."""
-    js_cmd = cfg.tests.get("js_command")
-    if not js_cmd:
+COMMAND_HINTS = {
+    ".js": ["npx", "vitest", "run"],
+    ".ts": ["npx", "vitest", "run"],
+    ".go": ["go", "test", "./..."],
+    ".rs": ["cargo", "test"],
+    ".java": ["mvn", "-q", "test"],
+    ".sh": ["bats"],
+    ".bats": ["bats"],
+    ".p": ["prowin", "-b", "-p", "ablunit.p"],
+}
+
+
+def _test_ext(target: str) -> str:
+    return Path(target.split("::")[0]).suffix.lower()
+
+
+def _command_for(cfg: ToolkitConfig, ext: str) -> list[str] | None:
+    """Configured command for a test file extension (`tests.commands`, legacy `tests.js_command`)."""
+    commands = cfg.tests.get("commands") or {}
+    if commands.get(ext):
+        return list(commands[ext])
+    if ext in JS_TEST_EXTS and cfg.tests.get("js_command"):
+        return list(cfg.tests["js_command"])
+    return None
+
+
+def _run_command_tests(cfg: ToolkitConfig, targets: list[str]) -> dict[str, Any]:
+    """Run the command configured for these test files; return exit status plus a bounded output tail."""
+    ext = _test_ext(targets[0])
+    cmd = _command_for(cfg, ext)
+    if not cmd:
+        hint = COMMAND_HINTS.get(ext) or COMMAND_HINTS.get(".ts" if ext in JS_TEST_EXTS else "", ["<runner>"])
         return {
             "ok": False,
             "status": "not_configured",
             "scope": " ".join(targets),
-            "note": 'Set "tests": {"js_command": ["npx", "vitest", "run"]} in .agents/config.json.',
+            "note": f'Set "tests": {{"commands": {{"{ext}": {json.dumps(hint)}}}}} in .agents/config.json.',
         }
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
-            [*js_cmd, *targets],
+            [*cmd, *targets],
             cwd=cfg.project_root,
             capture_output=True,
             text=True,
@@ -143,8 +181,8 @@ def run_compact_tests(
     """Run tests and return compact machine-readable results (failures only).
 
     Args:
-        scope: One or more space-separated test paths / node ids (default: `tests`). JS test
-            files are routed to `tests.js_command` from .agents/config.json.
+        scope: One or more space-separated test paths / node ids (default: `tests`). Non-Python
+            test files are routed to `tests.commands[<ext>]` from .agents/config.json.
         config: Toolkit config (loaded from PROJECT_ROOT when omitted).
     Returns:
         {ok, status?, exit_code, passed, failed, errors, skipped, duration_s, failures}.
@@ -167,9 +205,10 @@ def run_compact_tests(
             "note": f"Test path(s) {', '.join(requested)} do not exist yet.",
         }
 
-    js_targets = [t for t in targets if t.split("::")[0].endswith(JS_TEST_EXTS)]
-    if js_targets and len(js_targets) == len(targets):
-        return _run_js_tests(cfg, js_targets)
+    exts = {_test_ext(t) for t in targets}
+    # Directories (no suffix) and .py files go to pytest; a single other file type to its command
+    if len(exts) == 1 and not exts & {"", ".py"}:
+        return _run_command_tests(cfg, targets)
 
     target = " ".join(targets)
     py = _select_python(cfg)
@@ -228,6 +267,13 @@ def run_compact_tests(
     }
     if missing:
         result["missing_scopes"] = missing
+    missing_mod = re.search(r"No module named '([\w.]+)'", combined)
+    if missing_mod:
+        result["note"] = (
+            f"Module '{missing_mod.group(1)}' is not installed for {py}. Install it from the shell "
+            f"(e.g. `{py} -m pip install <package>` or `uv pip install --python {py} <package>`), "
+            'or point "tests": {"python": ...} in .agents/config.json at the right interpreter.'
+        )
     return result
 
 

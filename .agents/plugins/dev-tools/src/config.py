@@ -2,7 +2,7 @@
 Purpose: Load .agents/config.json and discover project roots, source files, and test files.
 Role: service
 Patterns: service-layer
-Tests: tests/test_toolkit.py, tests/test_navigation.py
+Tests: tests/test_toolkit.py, tests/test_navigation.py, tests/test_languages.py
 Invariants: Paths returned are project-relative; config defaults keep the toolkit usable offline.
 """
 
@@ -10,12 +10,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 DEFAULT_REQUIRED_HEADER_FIELDS = ("Purpose", "Role", "Patterns", "Tests", "Invariants")
 TEST_DIR_NAMES = frozenset({"tests", "test", "__tests__", "spec"})
+# foo_test.py / foo_test.go, foo.test.ts / foo.spec.jsx, FooTest.java / FooTests.cls, foo.bats
+TEST_NAME_RE = re.compile(
+    r"(_test\.(py|go)$|\.(test|spec)\.[cm]?[jt]sx?$|[a-z0-9]Tests?\.(java|cls)$|\.bats$)"
+)
 
 
 def is_test_path(path: str) -> bool:
@@ -24,7 +29,7 @@ def is_test_path(path: str) -> bool:
     name = p.name
     if any(part in TEST_DIR_NAMES for part in p.parts[:-1]):
         return True
-    if name.endswith(("_test.py", ".test.js", ".spec.js", ".test.ts", ".spec.ts")):
+    if TEST_NAME_RE.search(name):
         return True
     # `test_*.py` outside a test dir only counts at the repo root (src/test_runner.py is not a test)
     return name.startswith("test_") and len(p.parts) == 1
@@ -106,7 +111,12 @@ class ToolkitConfig:
         return sorted(set(discovered))
 
     def requires_header(self, rel_path: Path) -> bool:
-        """True if this relative path falls inside header_required_dirs."""
+        """True if this relative path falls inside header_required_dirs (and its language has headers)."""
+        from .languages import language_for
+
+        info = language_for(rel_path)
+        if info is not None and not info.header_expected:
+            return False
         if rel_path.name == "__init__.py":
             full = self.project_root / rel_path
             if full.exists() and len(full.read_text(encoding="utf-8", errors="ignore").strip()) < 120:

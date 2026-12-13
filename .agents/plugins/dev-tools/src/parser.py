@@ -1,22 +1,24 @@
 """
-Purpose: Tree-sitter based symbol, import, and call-graph extractor for Python and JavaScript.
+Purpose: Tree-sitter symbol, import, and call-graph extraction, dispatched per language via the registry.
 Role: util
 Patterns: none
-Tests: tests/test_toolkit.py, tests/test_navigation.py
-Invariants: Pure parsing (no I/O); nested functions are indexed as `outer.inner` and own their calls.
+Tests: tests/test_toolkit.py, tests/test_navigation.py, tests/test_languages.py
+Invariants: Pure parsing (no I/O); nested functions are `outer.inner` and own their calls; missing grammars degrade to "unknown".
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 
-import tree_sitter_javascript as tsjs
-import tree_sitter_python as tspython
-from tree_sitter import Language, Node, Parser
+from tree_sitter import Node, Parser
 
-PY_LANGUAGE = Language(tspython.language())
-JS_LANGUAGE = Language(tsjs.language())
+from .lang_abl import ABL, add_program_symbol, parse_df
+from .lang_generic import SPECS, extract
+from .languages import language_for, load_grammar
+from .parse_model import ExtractedEdge, ExtractedSymbol, ParsedFile, node_text
+
+__all__ = ["ExtractedEdge", "ExtractedSymbol", "ParsedFile", "parse_file"]
 
 NOISE_PY_CALLS = frozenset(
     {
@@ -217,37 +219,14 @@ NOISE_JS_ATTR_SUFFIXES = frozenset(
 )
 
 
-@dataclass
-class ExtractedSymbol:
-    name: str
-    qualified_name: str
-    kind: str  # class | function | method
-    start_line: int
-    end_line: int
-    signature: str
-    docstring: str = ""
-    top_level: bool = True  # False for closures and defs inside `if __name__ == "__main__"`
-
-
-@dataclass
-class ExtractedEdge:
-    source_symbol: str
-    target: str
-    edge_type: str  # imports | calls
-    line_number: int
-
-
-@dataclass
-class ParsedFile:
-    language: str
-    line_count: int
-    symbols: list[ExtractedSymbol] = field(default_factory=list)
-    edges: list[ExtractedEdge] = field(default_factory=list)
-    import_modules: list[str] = field(default_factory=list)  # module names only, in source order
-
-
 def _node_text(node: Node, src_bytes: bytes) -> str:
-    return src_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="ignore")
+    return node_text(node, src_bytes)
+
+
+@cache
+def _parser(language: str) -> Parser | None:
+    grammar = load_grammar(language)
+    return Parser(grammar) if grammar is not None else None
 
 
 def _clean_docstring(raw: str) -> str:
@@ -306,7 +285,12 @@ def _is_noisy_js_call(target: str) -> bool:
 
 
 PY_DEF_TYPES = frozenset({"function_definition", "class_definition", "decorated_definition"})
-JS_DEF_TYPES = frozenset({"function_declaration", "class_declaration"})
+JS_DEF_TYPES = frozenset({"function_declaration", "class_declaration", "abstract_class_declaration"})
+TS_TYPE_DECLS = {
+    "interface_declaration": "interface",
+    "type_alias_declaration": "type",
+    "enum_declaration": "enum",
+}
 
 
 def _nested_defs(node: Node, def_types: frozenset[str]) -> list[Node]:
@@ -346,13 +330,13 @@ def _collect_py_calls(node: Node, src_bytes: bytes, owner: str, out: list[Extrac
         _collect_py_calls(child, src_bytes, owner, out)
 
 
-def _parse_python(src_bytes: bytes) -> ParsedFile:
-    parser = Parser(PY_LANGUAGE)
+def _parse_python(src_bytes: bytes, parser: Parser) -> ParsedFile:
     tree = parser.parse(src_bytes)
     root = tree.root_node
     result = ParsedFile(
         language="python",
         line_count=len(src_bytes.splitlines()),
+        has_errors=root.has_error,
     )
 
     def walk(
@@ -534,13 +518,14 @@ def _extract_js_import_names(node: Node, src_bytes: bytes) -> list[str]:
     return names
 
 
-def _parse_javascript(src_bytes: bytes) -> ParsedFile:
-    parser = Parser(JS_LANGUAGE)
+def _parse_javascript(src_bytes: bytes, parser: Parser, language: str = "javascript") -> ParsedFile:
+    """JavaScript walker; also serves TypeScript/TSX (same node types plus TS declarations)."""
     tree = parser.parse(src_bytes)
     root = tree.root_node
     result = ParsedFile(
-        language="javascript",
+        language=language,
         line_count=len(src_bytes.splitlines()),
+        has_errors=root.has_error,
     )
 
     def _handle_lexical_declaration(node: Node, class_prefix: str) -> bool:
@@ -617,7 +602,24 @@ def _parse_javascript(src_bytes: bytes) -> ParsedFile:
             _handle_lexical_declaration(node, class_prefix)
             return
 
-        if ntype == "class_declaration":
+        if ntype in TS_TYPE_DECLS:
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                name = _node_text(name_node, src_bytes)
+                result.symbols.append(
+                    ExtractedSymbol(
+                        name=name,
+                        qualified_name=f"{class_prefix}.{name}" if class_prefix else name,
+                        kind=TS_TYPE_DECLS[ntype],
+                        start_line=node.start_point.row + 1,
+                        end_line=node.end_point.row + 1,
+                        signature=" ".join(_node_text(node, src_bytes).split("{", 1)[0].split())[:240],
+                        top_level=not class_prefix,
+                    )
+                )
+            return
+
+        if ntype in {"class_declaration", "abstract_class_declaration"}:
             name_node = node.child_by_field_name("name")
             body = node.child_by_field_name("body")
             if name_node:
@@ -681,10 +683,30 @@ def _parse_javascript(src_bytes: bytes) -> ParsedFile:
 
 
 def parse_file(rel_path: Path, source: str) -> ParsedFile:
-    """Parse a Python or JavaScript source file using Tree-sitter."""
+    """Parse a source file with the Tree-sitter grammar registered for its extension.
+
+    Unknown extensions, and languages whose optional grammar is not installed, return
+    ParsedFile(language="unknown") with an explanatory `note` instead of raising.
+    """
     src_bytes = source.encode("utf-8")
-    if rel_path.suffix == ".py":
-        return _parse_python(src_bytes)
-    if rel_path.suffix == ".js":
-        return _parse_javascript(src_bytes)
-    return ParsedFile(language="unknown", line_count=len(source.splitlines()))
+    info = language_for(rel_path)
+    if info is None:
+        return ParsedFile(language="unknown", line_count=len(source.splitlines()))
+    if info.name == "df":
+        return parse_df(source)
+    parser = _parser(info.name)
+    if parser is None:
+        return ParsedFile(
+            language="unknown",
+            line_count=len(source.splitlines()),
+            note=f"{info.name} grammar not installed ({info.package}).",
+        )
+    if info.name == "python":
+        return _parse_python(src_bytes, parser)
+    if info.name in {"javascript", "typescript", "tsx"}:
+        return _parse_javascript(src_bytes, parser, info.name)
+    if info.name == "abl":
+        parsed = extract(ABL, "abl", src_bytes, parser)
+        add_program_symbol(parsed, rel_path)
+        return parsed
+    return extract(SPECS[info.name], info.name, src_bytes, parser)

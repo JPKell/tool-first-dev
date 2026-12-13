@@ -2,7 +2,7 @@
 Purpose: Context-saving navigation (file outlines, exact symbol source, grouped text search, affected tests).
 Role: service
 Patterns: service-layer
-Tests: tests/test_navigation.py
+Tests: tests/test_navigation.py, tests/test_languages.py
 Invariants: Reads live files (never a stale index) for code; every result is size-bounded.
 """
 
@@ -72,7 +72,7 @@ def outline(cfg: ToolkitConfig, path: str) -> dict[str, Any]:
         return {
             "path": rel.as_posix(),
             "lines": len(source.splitlines()),
-            "note": "No parser for this file type; use search_text or a ranged Read.",
+            "note": parsed.note or "No parser for this file type; use search_text or a ranged Read.",
             "_baseline_bytes": len(source.encode("utf-8")),
         }
     header = parse_and_validate_header(rel, source, cfg, parsed=parsed)
@@ -94,6 +94,8 @@ def outline(cfg: ToolkitConfig, path: str) -> dict[str, Any]:
         "purpose": header.purpose,
         "symbols": symbols,
         "imports": parsed.import_modules,
+        "parse_errors": parsed.has_errors or None,
+        "dynamic_calls": parsed.dynamic_calls or None,
         "_baseline_bytes": len(source.encode("utf-8")),
     }
     return {k: v for k, v in out.items() if v not in ("", [], None)}

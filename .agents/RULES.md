@@ -47,7 +47,7 @@ Tests are written before or alongside implementation, linked via the module's `T
 ## 3. Documentation Contract
 
 ### Module Header (Required)
-Every source file inside `header_required_dirs` (configured in `.agents/config.json`) must begin with a structured header. The fields only a human/agent can supply are required (`required_header_fields`):
+Every source file inside `header_required_dirs` (configured in `.agents/config.json`) must begin with a structured header, written in that language's leading comment (Python docstring, `/* */` or `//` block, `#` lines after a shebang, or `<!-- -->` for HTML; `.df` schema dumps are exempt). The fields only a human/agent can supply are required (`required_header_fields`):
 
 - **Purpose** — One clear sentence describing what the module does.
 - **Role** — Exactly one tag from the Role Vocabulary above.
@@ -57,7 +57,7 @@ Every source file inside `header_required_dirs` (configured in `.agents/config.j
 
 Fields the code already knows are derived from the AST when omitted:
 
-- **Exposes** — Public top-level classes/functions. If written, every name must be defined in the module (free-form entries such as routes, e.g. `GET /users`, are not checked).
+- **Exposes** — Public top-level classes/functions/procedures/types (case-insensitive for ABL). If written, every name must be defined in the module (free-form entries such as routes, e.g. `GET /users`, are not checked).
 - **Depends on** — Imported modules.
 
 `lint_and_headers` reports **header drift** (an `Exposes` name that no longer exists, or a missing `Tests:` path) so headers cannot silently go stale. `scaffold_module` writes a valid header for you.

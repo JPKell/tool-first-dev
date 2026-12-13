@@ -2,7 +2,7 @@
 Purpose: Incremental/full knowledge-graph indexing with optional OpenWeightGym summaries & embeddings.
 Role: service
 Patterns: service-layer
-Tests: tests/test_toolkit.py, tests/test_navigation.py
+Tests: tests/test_toolkit.py, tests/test_navigation.py, tests/test_languages.py
 Invariants: Local AST/header indexing never depends on the network; remote sync backs off on outages.
 """
 
@@ -13,6 +13,7 @@ import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -20,6 +21,7 @@ import httpx
 from .config import ToolkitConfig, load_config
 from .graph_store import GraphStore
 from .headers import parse_and_validate_header
+from .languages import LANGUAGES, grammar_status, language_for
 from .owg_client import OWGClient, OWGError, load_owg_settings
 from .parser import parse_file
 from .similarity import build_embedding_document
@@ -300,6 +302,11 @@ def reindex_project(
         "remote_errors": remote_errors,
         "remote_skipped": remote_skipped,
         "graph_stats": store.stats(),
+        "grammars": {
+            name: status
+            for name, status in grammar_status().items()
+            if any(LANGUAGES[name] is language_for(Path(f"x{ext}")) for ext in cfg.extensions)
+        },
         "indexed_at": now,
     }
 
@@ -358,6 +365,11 @@ def get_index_status(config: ToolkitConfig | None = None) -> dict[str, Any]:
         "owg_configured": owg_settings.is_configured,
         "owg_base_url": owg_settings.base_url if owg_settings.is_configured else "",
         "graph_stats": store.stats(),
+        "grammars": {
+            name: status
+            for name, status in grammar_status().items()
+            if any(LANGUAGES[name] is language_for(Path(f"x{ext}")) for ext in cfg.extensions)
+        },
         "meta": meta,
         "unindexed_files": _cap(unindexed),
         "stale_files": _cap(stale),

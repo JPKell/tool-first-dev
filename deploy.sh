@@ -118,7 +118,17 @@ fi
 
 SOURCE_DIRS_CSV="$(prompt "Source directories to index (comma-separated)" "$DEFAULT_SRC_DIRS")"
 HEADER_DIRS_CSV="$(prompt "Directories requiring module headers (comma-separated)" "$DEFAULT_HDR_DIRS")"
-EXTENSIONS_CSV="$(prompt "File extensions to index (comma-separated)" ".py, .js")"
+# Default extensions: supported languages actually present in the target (else Python + JS)
+SUPPORTED_EXTS=".py .js .mjs .cjs .jsx .ts .tsx .go .rs .java .sh .bash .html .htm .css .p .w .cls .i .df"
+DETECTED_EXTS=""
+for ext in $SUPPORTED_EXTS; do
+  if find "$TARGET_DIR" -type f -name "*$ext" -not -path "*/.git/*" -not -path "*/node_modules/*" \
+       -not -path "*/.venv/*" -not -path "*/.agents/*" -print -quit 2>/dev/null | grep -q .; then
+    DETECTED_EXTS="${DETECTED_EXTS:+$DETECTED_EXTS, }$ext"
+  fi
+done
+info "Supported extensions: $SUPPORTED_EXTS"
+EXTENSIONS_CSV="$(prompt "File extensions to index (comma-separated)" "${DETECTED_EXTS:-.py, .js}")"
 SUITE_APP="$(prompt "OpenWeightGym suite application tag" "${PROJECT_SLUG}-dev-tools")"
 
 # 3. Overwrite policy for existing files

@@ -2,7 +2,7 @@
 Purpose: Create new modules (and their linked test stubs) from role templates with valid headers.
 Role: service
 Patterns: service-layer, structured-errors
-Tests: tests/test_navigation.py
+Tests: tests/test_navigation.py, tests/test_languages.py
 Invariants: Never overwrites an existing file; generated headers always validate against config.
 """
 
@@ -15,6 +15,7 @@ from typing import Any
 from .config import ToolkitConfig, is_test_path
 from .headers import parse_and_validate_header
 from .indexer import reindex_project
+from .languages import language_for
 from .parser import parse_file
 
 FALLBACK_TEMPLATES = {
@@ -32,7 +33,7 @@ FALLBACK_TEST_TEMPLATES = {
 
 
 def _pascal(stem: str) -> str:
-    return "".join(part.capitalize() for part in re.split(r"[_\-.]+", stem) if part)
+    return "".join(part[:1].upper() + part[1:] for part in re.split(r"[_\-.]+", stem) if part)
 
 
 def _camel(stem: str) -> str:
@@ -54,6 +55,10 @@ def _default_test_path(cfg: ToolkitConfig, rel: Path) -> str:
     return f"{_test_dir(cfg)}/{stem}.test{rel.suffix}"
 
 
+def _has_test_template(cfg: ToolkitConfig, suffix: str) -> bool:
+    return (cfg.templates_dir / f"test{suffix}.tmpl").is_file() or suffix in FALLBACK_TEST_TEMPLATES
+
+
 def _load_template(cfg: ToolkitConfig, role: str, suffix: str, test: bool = False) -> str:
     name = f"test{suffix}.tmpl" if test else f"{role}{suffix}.tmpl"
     candidates = [cfg.templates_dir / name]
@@ -68,13 +73,22 @@ def _load_template(cfg: ToolkitConfig, role: str, suffix: str, test: bool = Fals
     return table[suffix]
 
 
-def _render_header(cfg: ToolkitConfig, suffix: str, fields: dict[str, str]) -> str:
+def _render_header(cfg: ToolkitConfig, rel: Path, fields: dict[str, str]) -> str:
+    """Render header fields in the file language's comment style (docstring, /* */, #, <!-- -->)."""
     ordered = [f for f in cfg.required_header_fields if f in fields] + [
         f for f in fields if f not in cfg.required_header_fields
     ]
     lines = [f"{key}: {fields[key]}" for key in ordered]
-    if suffix == ".py":
+    info = language_for(rel)
+    style = info.comment_style if info else "c"
+    if style == "python":
         return '"""\n' + "\n".join(lines) + '\n"""'
+    if style == "hash":
+        return "\n".join(f"# {line}" for line in lines)
+    if style == "html":
+        return "<!--\n" + "\n".join(lines) + "\n-->"
+    if info is not None and info.name == "abl":
+        return "/*\n" + "\n".join(f" * {line}" for line in lines) + "\n */"
     return "/**\n" + "\n".join(f" * {line}" for line in lines) + "\n */"
 
 
@@ -97,7 +111,7 @@ def scaffold_module(
         invariants: Header Invariants text.
         with_test: Also create the linked test file if it does not exist.
     Returns:
-        {created, header_valid, header_errors, next_steps}.
+        {created, header_valid, header_errors, notes, next_steps}.
     Side effects: Writes new files and runs a local (no network) incremental reindex.
     Raises:
         ValueError: unknown role/pattern, path outside project, or path already exists.
@@ -119,14 +133,22 @@ def scaffold_module(
     if rel.suffix not in cfg.extensions:
         raise ValueError(f"Extension '{rel.suffix}' is not indexed (extensions: {', '.join(cfg.extensions)}).")
 
+    notes: list[str] = []
+    if with_test and not _has_test_template(cfg, rel.suffix):
+        with_test = False
+        notes.append(
+            f"No test template for '{rel.suffix}' files (add .agents/templates/test{rel.suffix}.tmpl); "
+            "created the module with 'Tests: none'."
+        )
     test_rel = _default_test_path(cfg, rel) if with_test else "none"
     stem = rel.stem
     module = ".".join(rel.with_suffix("").parts)
     values = {
         "class_name": _pascal(stem),
-        "func_name": _camel(stem) if rel.suffix != ".py" else stem,
+        "func_name": stem if rel.suffix in {".py", ".rs", ".sh", ".p", ".w", ".i"} else _camel(stem),
         "module": module,
         "stem": stem,
+        "package": rel.parent.name or "main",
     }
     header_fields = {
         "Purpose": purpose.strip().rstrip(".") + ".",
@@ -144,7 +166,7 @@ def scaffold_module(
         draft = parse_file(rel, body.replace("{header}", ""))
         public = [s.qualified_name for s in draft.symbols if s.top_level and not s.name.startswith("_")]
         header_fields["Exposes"] = ", ".join(public) or "none"
-    content = body.replace("{header}", _render_header(cfg, rel.suffix, header_fields))
+    content = body.replace("{header}", _render_header(cfg, rel, header_fields))
 
     created: list[str] = []
     full.parent.mkdir(parents=True, exist_ok=True)
@@ -172,8 +194,11 @@ def scaffold_module(
         "created": created,
         "header_valid": header.is_valid,
         "header_errors": header.errors,
+        "notes": notes,
         "next_steps": [
-            f"Write real assertions in {test_rel} first (TDD red), then run_tests(scope='{test_rel}').",
+            f"Write real assertions in {test_rel} first (TDD red), then run_tests(scope='{test_rel}')."
+            if test_rel != "none"
+            else "No linked test: document expected behaviour in the header Invariants.",
             f"Implement {rel.as_posix()}, then lint_and_headers(scope='{rel.as_posix()}').",
         ],
     }

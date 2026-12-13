@@ -20,10 +20,12 @@ from .config import ToolkitConfig, find_project_root, load_config
 from .indexer import reindex_project
 from .observability import log_agent_fallback, log_non_mcp_tool, recent_mcp_call
 
-RAW_PYTEST_RE = re.compile(
-    r"(^|[;&|\s])(?:[\w./-]+/)?(?:python3?(?:\.\d+)?\s+-m\s+)?(?:[\w./-]+/)?pytest(\s|$)"
-)
-RAW_RUFF_RE = re.compile(r"(^|[;&|\s])(?:[\w./-]+/)?ruff\s+(check|format)(\s|$)")
+SEGMENT_SPLIT_RE = re.compile(r"&&|\|\||;|\||\n")
+ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# Prefixes that run the *next* word as the real command
+WRAPPERS = frozenset({"sudo", "env", "time", "nice", "nohup", "exec", "command", "npx", "uvx", "pipx"})
+RUNNER_SUBCOMMANDS = frozenset({"uv", "poetry", "pipenv", "hatch", "pdm", "rye", "conda"})
+INFO_FLAGS = frozenset({"--version", "-V", "--help", "-h"})
 SEARCH_CMD_RE = re.compile(r"(^|[;&|\s])(grep|rg|ripgrep|find|fd|fdfind|ag|ack)(\s|$)")
 PROTECTED_FILENAMES = {".env", ".env.local", ".env.production", "secrets.json"}
 TOOLKIT_REL = ".agents/plugins/dev-tools"
@@ -106,6 +108,48 @@ def _shell_tokens(cmd: str) -> list[str]:
         return shlex.split(cmd, comments=True)
     except ValueError:
         return cmd.split()
+
+
+def _executed_command(segment: str) -> list[str]:
+    """Tokens of the program a shell segment actually runs, with wrappers peeled off.
+
+    `PYTHONPATH=. uv run python -m pytest -q` -> ["pytest", "-q"]; `pip install pytest` -> ["pip", ...].
+    """
+    tokens = _shell_tokens(segment)
+    while tokens:
+        head = Path(tokens[0]).name
+        if ENV_ASSIGN_RE.match(tokens[0]) or head in WRAPPERS:
+            tokens = tokens[1:]
+        elif head in RUNNER_SUBCOMMANDS and len(tokens) > 1 and tokens[1] == "run":
+            tokens = tokens[2:]
+            while tokens and tokens[0].startswith("-"):  # `uv run --with x pytest`: skip runner options
+                tokens = tokens[2:] if tokens[0] in {"--with", "--python", "-p", "-n", "--name"} else tokens[1:]
+        elif re.fullmatch(r"python3?(\.\d+)?", head) and len(tokens) > 2 and tokens[1] == "-m":
+            tokens = tokens[2:]
+        else:
+            break
+    if tokens:
+        tokens = [Path(tokens[0]).name, *tokens[1:]]
+    return tokens
+
+
+def runs_tool(cmd: str, tool: str) -> bool:
+    """True if any segment of a shell command *executes* pytest / ruff check|format.
+
+    Installing, inspecting, or mentioning the tool (`pip install pytest`, `pytest --version`,
+    `git commit -m "fix ruff check"`) does not count.
+    """
+    for segment in SEGMENT_SPLIT_RE.split(cmd):
+        tokens = _executed_command(segment)
+        if not tokens or tokens[0] != tool:
+            continue
+        args = tokens[1:]
+        if args and all(a in INFO_FLAGS for a in args):
+            continue
+        if tool == "ruff" and not (args and args[0] in {"check", "format"}):
+            continue
+        return True
+    return False
 
 
 def _in_toolkit(cfg: ToolkitConfig, path_str: str, base: Path) -> bool:
@@ -264,9 +308,9 @@ def _suggest_mcp_tool(
 ) -> str | None:
     if tool_name in {"run_command", "Bash"}:
         cmd = _extract_cmd_arg(args)
-        if RAW_PYTEST_RE.search(cmd):
+        if runs_tool(cmd, "pytest"):
             return "run_tests"
-        if RAW_RUFF_RE.search(cmd):
+        if runs_tool(cmd, "ruff"):
             return "lint_and_headers"
         if SEARCH_CMD_RE.search(cmd):
             return "search_text / lookup_symbol"
@@ -390,17 +434,20 @@ def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
                 return _deny(reason)
             if _is_toolkit_self_command(cfg, cmd, payload):
                 return _allow_response(payload)
-            if RAW_PYTEST_RE.search(cmd):
+            if runs_tool(cmd, "pytest"):
                 return _deny(
-                    "Blocked by Tool-First guardrail: use MCP tool 'run_tests' (or 'affected_tests') "
-                    "(server: project-dev / dev-tools_project-dev) instead of shell pytest "
-                    "for compact, machine-readable failure output."
+                    "Blocked by Tool-First guardrail: run tests with MCP tool 'run_tests' (or "
+                    "'affected_tests') (server: project-dev / dev-tools_project-dev) for compact "
+                    "failure output. Only *running* pytest is redirected: installing packages "
+                    "(pip/uv/npm/apt) and other shell commands are allowed, so re-run any install "
+                    "step on its own."
                 )
-            if RAW_RUFF_RE.search(cmd):
+            if runs_tool(cmd, "ruff"):
                 return _deny(
-                    "Blocked by Tool-First guardrail: use MCP tool 'lint_and_headers' "
-                    "(server: project-dev / dev-tools_project-dev) instead of shell ruff "
-                    "so both Ruff lint and module headers are verified together."
+                    "Blocked by Tool-First guardrail: lint with MCP tool 'lint_and_headers' "
+                    "(server: project-dev / dev-tools_project-dev) so Ruff and module headers are "
+                    "checked together. Only *running* ruff check/format is redirected: installing "
+                    "packages and other shell commands are allowed."
                 )
     except Exception as exc:
         print(f"[dev-tools hook:pre_tool] {exc}", file=sys.stderr)
@@ -456,7 +503,7 @@ def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
                 # Shell edits (sed -i, heredocs, git checkout, ...) bypass Write/Edit hooks;
                 # hash-based incremental reindex keeps the graph fresh mid-turn.
                 reindex_project(config=cfg, full=False, sync_remote=False, trigger=f"hook:{tool_name}")
-            if tool_name == "Grep" or any(tok in cmd for tok in ("grep ", "rg ", "find ", "pytest", "ruff")):
+            if tool_name == "Grep" or SEARCH_CMD_RE.search(cmd) or runs_tool(cmd, "pytest") or runs_tool(cmd, "ruff"):
                 log_agent_fallback(cfg.usage_log_path, tool_name, cmd)
     except Exception as exc:
         print(f"[dev-tools hook:post_tool] {exc}", file=sys.stderr)

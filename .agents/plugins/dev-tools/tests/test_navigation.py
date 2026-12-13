@@ -368,6 +368,40 @@ def test_pre_tool_closes_bypasses_and_guards_shell_writes(tmp_path: Path) -> Non
     assert not _denied(_bash(repo, "grep foo .agents/state/tool_usage.jsonl > /tmp/out.txt"))
 
 
+def test_pre_tool_only_blocks_running_tests_not_installing_tools(tmp_path: Path) -> None:
+    """Guardrails redirect *running* pytest/ruff; installs and other shell work stay allowed."""
+    repo = _lean_repo(tmp_path)
+    for cmd in [
+        "pip install pytest",
+        "uv pip install pytest-asyncio pytest",
+        "uv add --dev pytest ruff",
+        "poetry add --group dev pytest",
+        "pip show pytest",
+        "pytest --version",
+        "ruff --version",
+        "pip install ruff && ruff --version",
+        "npm install -D vitest",
+        "sudo apt-get install -y libpq-dev",
+        "echo 'run pytest later'",
+        "git commit -m 'fix ruff check warnings'",
+    ]:
+        assert not _denied(_bash(repo, cmd)), cmd
+    for cmd in [
+        "pytest tests/",
+        "python -m pytest -q",
+        "uv run pytest tests/",
+        "poetry run pytest",
+        "pip install -e . && pytest tests",
+        "PYTHONPATH=. pytest",
+        "ruff check app",
+        "uv run ruff format .",
+    ]:
+        res = _bash(repo, cmd)
+        assert _denied(res), cmd
+    reason = _bash(repo, "pytest tests/")["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "install" in reason.lower()  # tells the agent installs are fine
+
+
 def test_post_tool_reindexes_after_shell_edits(tmp_path: Path) -> None:
     repo, cfg, store = _indexed(tmp_path)
     p = repo / "app/math_util.py"
